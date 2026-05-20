@@ -1,39 +1,60 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
-const path = require("path");
-require("dotenv").config({ path: path.resolve(__dirname, "../.env") });
+const helmet = require("helmet");
+const morgan = require("morgan");
+const rateLimit = require("express-rate-limit");
+require("dotenv").config();
+
+const authRoutes = require("./routes/authRoutes");
+const taskRoutes = require("./routes/taskRoutes");
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+const port = process.env.PORT || 5000;
 
-mongoose
-  .connect(process.env.MONGO_URI)
-  .then(() => console.log("MongoDB Connected"))
-  .catch((err) => console.log(err));
+app.use(helmet());
+app.use(
+  cors({
+    origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",") : ["http://localhost:3000"],
+    credentials: true,
+  }),
+);
+app.use(express.json({ limit: "1mb" }));
+app.use(morgan("dev"));
+app.use(
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+  }),
+);
 
-const Item = mongoose.model("Item", { name: String });
-
-app.get("/api/items", async (req, res) => {
-  const { q } = req.query;
-  const filter = q
-    ? { name: { $regex: q, $options: "i" } }
-    : {};
-
-  const items = await Item.find(filter);
-  res.json(items);
+app.get("/api/health", (req, res) => {
+  res.json({ status: "ok", service: "backend", uptime: process.uptime() });
 });
 
-app.post("/api/items", async (req, res) => {
-  const newItem = new Item({ name: req.body.name });
-  await newItem.save();
-  res.json(newItem);
+app.use("/api/auth", authRoutes);
+app.use("/api/tasks", taskRoutes);
+
+app.use((req, res) => {
+  res.status(404).json({ message: "Route not found" });
 });
 
-app.delete("/api/items/:id", async (req, res) => {
-  await Item.findByIdAndDelete(req.params.id);
-  res.json({ message: "Item deleted" });
+app.use((err, req, res, next) => {
+  const statusCode = err.statusCode || 500;
+  res.status(statusCode).json({ message: err.message || "Server error" });
 });
 
-app.listen(5000, () => console.log("Server running on port 5000"));
+async function startServer() {
+  try {
+    await mongoose.connect(process.env.MONGO_URI);
+    console.log("MongoDB Connected");
+    app.listen(port, () => console.log(`Server running on port ${port}`));
+  } catch (error) {
+    console.error("Database connection failed:", error.message);
+    process.exit(1);
+  }
+}
+
+startServer();

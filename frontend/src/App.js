@@ -1,239 +1,257 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import "./App.css";
 import FlowImage from "./FlowImage.png";
 
-const deliverySteps = [
-  "Developer Code Push (GitHub)",
-  "GitHub Actions Trigger",
-  "Build Stage (Install deps + compile/test)",
-  "Docker Build (Create service images)",
-  "Push to Docker Hub",
-  "Docker Compose Deployment",
-  "Frontend + Backend + Database Containers",
-  "Application Running",
-];
+const API_BASE = process.env.REACT_APP_API_BASE || "http://localhost:5000/api";
 
-const actionFlows = {
-  idle: {
-    label: "Ready",
-    title: "Live Action Tracker",
-    description: "Select any action and the tracker above will animate the exact data journey.",
-    status: "Ready for add, search, clear, or delete.",
-    phases: [
-      "Idle",
-      "Awaiting action",
-      "Backend connect",
-      "Response wait",
-      "Frontend refresh",
-    ],
-    line: "Idle -> Awaiting action -> Backend -> Response -> Frontend refresh",
-    accent: "idle",
-  },
-  add: {
-    label: "Add Item",
-    title: "Create Flow Tracker",
-    description: "A new item is created, stored in MongoDB, and then refreshed back into the UI.",
-    status: "Adding item with live transfer animation...",
-    phases: [
-      "Data send",
-      "Backend receive",
-      "MongoDB store",
-      "Response return",
-      "Frontend refresh",
-    ],
-    line: "Data send -> Backend -> MongoDB -> Response -> Frontend refresh",
-    accent: "add",
-  },
-  search: {
-    label: "Search",
-    title: "Search Flow Tracker",
-    description: "The query moves through backend filtering and returns matched records only.",
-    status: "Searching with live backend filtering...",
-    phases: [
-      "Query send",
-      "Backend lookup",
-      "MongoDB filter",
-      "Response return",
-      "Frontend refresh",
-    ],
-    line: "Query send -> Backend -> MongoDB filter -> Response -> Frontend refresh",
-    accent: "search",
-  },
-  clear: {
-    label: "Clear",
-    title: "Clear Filter Tracker",
-    description: "The filter is removed and the full list is restored from the backend.",
-    status: "Clearing search and restoring the full list...",
-    phases: [
-      "Clear filter",
-      "Backend request",
-      "MongoDB list",
-      "Response return",
-      "Frontend refresh",
-    ],
-    line: "Clear filter -> Backend -> MongoDB list -> Response -> Frontend refresh",
-    accent: "clear",
-  },
-  remove: {
-    label: "Delete",
-    title: "Delete Flow Tracker",
-    description: "The selected item is removed in the backend and the UI refreshes afterward.",
-    status: "Deleting item with live backend sync...",
-    phases: [
-      "Delete send",
-      "Backend receive",
-      "MongoDB remove",
-      "Response return",
-      "Frontend refresh",
-    ],
-    line: "Delete send -> Backend -> MongoDB remove -> Response -> Frontend refresh",
-    accent: "delete",
-  },
+const defaultAuthForm = { name: "", email: "", password: "" };
+const defaultTaskForm = {
+  title: "",
+  description: "",
+  status: "todo",
+  priority: "medium",
+  dueDate: "",
+  category: "general",
 };
+const defaultFilters = {
+  search: "",
+  status: "all",
+  priority: "all",
+  category: "",
+  sortBy: "updatedAt",
+  sortOrder: "desc",
+};
+const defaultSummary = { total: 0, completed: 0, overdue: 0, byStatus: {}, byPriority: {} };
+
+const api = axios.create({ baseURL: API_BASE });
+
+function authHeaders(token) {
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+function formatDate(value) {
+  if (!value) return "No due date";
+  return new Date(value).toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+function isOverdue(task) {
+  return task.dueDate && task.status !== "done" && new Date(task.dueDate).getTime() < Date.now();
+}
 
 function App() {
-  const [items, setItems] = useState([]);
-  const [name, setName] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [activeSearch, setActiveSearch] = useState("");
-  const [status, setStatus] = useState("");
-  const [isLoading, setIsLoading] = useState(false);
-  const [isSimulating, setIsSimulating] = useState(false);
-  const [simulationProgress, setSimulationProgress] = useState(0);
-  const [flowStepIndex, setFlowStepIndex] = useState(-1);
-  const [activeAction, setActiveAction] = useState("idle");
-  const [simulationStepIndex, setSimulationStepIndex] = useState(-1);
-  const activeActionMeta = actionFlows[activeAction] || actionFlows.idle;
+  const [token, setToken] = useState(() => window.localStorage.getItem("devops-task-token") || "");
+  const [user, setUser] = useState(null);
+  const [authMode, setAuthMode] = useState("login");
+  const [authForm, setAuthForm] = useState(defaultAuthForm);
+  const [taskForm, setTaskForm] = useState(defaultTaskForm);
+  const [editingTaskId, setEditingTaskId] = useState("");
+  const [filters, setFilters] = useState(defaultFilters);
+  const [tasks, setTasks] = useState([]);
+  const [summary, setSummary] = useState(defaultSummary);
+  const [message, setMessage] = useState("Sign in to manage tasks, track progress, and view analytics.");
+  const [busy, setBusy] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
 
-  const playSimulation = async (actionKey, runFn) => {
-    const meta = actionFlows[actionKey] || actionFlows.idle;
-    const stepSequence = meta.phases;
-    setActiveAction(actionKey);
-    setIsSimulating(true);
-    setSimulationProgress(0);
-    setSimulationStepIndex(0);
-    setStatus(meta.status);
+  async function refreshData(currentToken = token, currentFilters = filters) {
+    if (!currentToken) return;
 
-    const progressTimer = window.setInterval(() => {
-      setSimulationProgress((current) => Math.min(current + 2, 100));
-    }, 60);
-
-    const stepTimers = stepSequence.map((_, index) =>
-      window.setTimeout(() => setSimulationStepIndex(index), index * 600),
-    );
-
+    setBusy(true);
     try {
-      await new Promise((resolve) => window.setTimeout(resolve, 3000));
-      if (runFn) {
-        await runFn();
+      const query = new URLSearchParams();
+
+      if (currentFilters.search.trim()) query.set("search", currentFilters.search.trim());
+      if (currentFilters.status !== "all") query.set("status", currentFilters.status);
+      if (currentFilters.priority !== "all") query.set("priority", currentFilters.priority);
+      if (currentFilters.category.trim()) query.set("category", currentFilters.category.trim());
+      query.set("sortBy", currentFilters.sortBy);
+      query.set("sortOrder", currentFilters.sortOrder);
+
+      const [tasksResponse, summaryResponse] = await Promise.all([
+        api.get(`/tasks?${query.toString()}`, { headers: authHeaders(currentToken) }),
+        api.get("/tasks/summary", { headers: authHeaders(currentToken) }),
+      ]);
+
+      setTasks(tasksResponse.data);
+      setSummary(summaryResponse.data);
+      if (tasksResponse.data.length === 0) {
+        setMessage("No tasks match the current filter set.");
+      } else {
+        setMessage(`Loaded ${tasksResponse.data.length} task${tasksResponse.data.length === 1 ? "" : "s"}.`);
       }
+    } catch (error) {
+      setMessage(error.response?.data?.message || "Could not load tasks from the backend.");
     } finally {
-      window.clearInterval(progressTimer);
-      stepTimers.forEach((timer) => window.clearTimeout(timer));
-      setSimulationProgress(100);
-      window.setTimeout(() => {
-        setIsSimulating(false);
-        setSimulationStepIndex(-1);
-        setSimulationProgress(0);
-      }, 500);
+      setBusy(false);
     }
-  };
-
-  const fetchItems = async (query = activeSearch) => {
-    try {
-      setIsLoading(true);
-      setFlowStepIndex(query ? 4 : 4);
-      setStatus(query ? `Searching backend for \"${query}\"...` : "Loading items from backend...");
-      const res = await axios.get("http://localhost:5000/api/items", {
-        params: query ? { q: query } : {},
-      });
-      setItems(res.data);
-      setFlowStepIndex(5);
-      setStatus(query ? `Search results loaded for \"${query}\"` : "Items loaded from backend");
-    } catch (err) {
-      setStatus(activeSearch ? "Failed to search items from backend" : "Failed to load items from backend");
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const addItem = async () => {
-    if (!name.trim()) return;
-    try {
-      setIsLoading(true);
-      setFlowStepIndex(0);
-      setStatus("Preparing create flow...");
-
-      setFlowStepIndex(1);
-      await axios.post("http://localhost:5000/api/items", { name });
-
-      setFlowStepIndex(2);
-      setName("");
-
-      await playSimulation("add", async () => {
-        setFlowStepIndex(3);
-        await fetchItems(activeSearch);
-      });
-      setStatus("Data sent -> stored -> response returned -> UI synced");
-    } catch (err) {
-      setStatus("Failed to save item to backend");
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleSearch = async () => {
-    const query = searchInput.trim();
-    setActiveSearch(query);
-    setIsLoading(true);
-    try {
-      await playSimulation("search", async () => {
-        await fetchItems(query);
-      });
-      setStatus(query ? `Search results loaded for \"${query}\"` : "Search results loaded");
-    } catch (err) {
-      setStatus("Failed to search items from backend");
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const clearSearch = async () => {
-    setIsLoading(true);
-    try {
-      await playSimulation("clear", async () => {
-        setSearchInput("");
-        setActiveSearch("");
-        await fetchItems("");
-      });
-      setStatus("Search cleared and full list restored");
-    } catch (err) {
-      setStatus("Failed to clear search");
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const deleteItem = async (id) => {
-    try {
-      setIsLoading(true);
-        await playSimulation("remove", async () => {
-          setStatus("Deleting item from backend...");
-          await axios.delete(`http://localhost:5000/api/items/${id}`);
-          await fetchItems(activeSearch);
-      });
-      setStatus("Item deleted and list refreshed");
-    } catch (err) {
-      setStatus("Failed to delete item");
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  }
 
   useEffect(() => {
-    fetchItems();
-  }, []);
+    if (!token) {
+      setUser(null);
+      setTasks([]);
+      setSummary(defaultSummary);
+      return;
+    }
+
+    window.localStorage.setItem("devops-task-token", token);
+
+    const loadSession = async () => {
+      try {
+        const meResponse = await api.get("/auth/me", { headers: authHeaders(token) });
+        setUser(meResponse.data.user);
+        await refreshData(token, filters);
+      } catch (error) {
+        logout();
+        setMessage("Session expired. Please sign in again.");
+      }
+    };
+
+    loadSession();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  const completionRate = useMemo(() => {
+    if (!summary.total) return 0;
+    return Math.round((summary.completed / summary.total) * 100);
+  }, [summary.completed, summary.total]);
+
+  const statusBadges = [
+    { label: "Total", value: summary.total, tone: "neutral" },
+    { label: "Completed", value: summary.completed, tone: "success" },
+    { label: "Overdue", value: summary.overdue, tone: "danger" },
+    { label: "Progress", value: `${completionRate}%`, tone: "accent" },
+  ];
+
+  async function handleAuthSubmit(event) {
+    event.preventDefault();
+    setAuthBusy(true);
+    setMessage("Authenticating...");
+
+    try {
+      const endpoint = authMode === "login" ? "/auth/login" : "/auth/register";
+      const payload = authMode === "login" ? { email: authForm.email, password: authForm.password } : authForm;
+      const response = await api.post(endpoint, payload);
+
+      setToken(response.data.token);
+      setUser(response.data.user);
+      window.localStorage.setItem("devops-task-token", response.data.token);
+      setAuthForm(defaultAuthForm);
+      setMessage(`Welcome, ${response.data.user.name}.`);
+    } catch (error) {
+      setMessage(error.response?.data?.message || "Authentication failed.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function logout() {
+    window.localStorage.removeItem("devops-task-token");
+    setToken("");
+    setUser(null);
+    setTasks([]);
+    setSummary(defaultSummary);
+    setTaskForm(defaultTaskForm);
+    setEditingTaskId("");
+    setMessage("Signed out.");
+  }
+
+  function clearTaskForm() {
+    setTaskForm(defaultTaskForm);
+    setEditingTaskId("");
+  }
+
+  async function handleTaskSubmit(event) {
+    event.preventDefault();
+
+    if (!token) {
+      setMessage("Sign in before creating tasks.");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const payload = {
+        ...taskForm,
+        dueDate: taskForm.dueDate || null,
+      };
+
+      if (editingTaskId) {
+        await api.put(`/tasks/${editingTaskId}`, payload, { headers: authHeaders(token) });
+        setMessage("Task updated successfully.");
+      } else {
+        await api.post("/tasks", payload, { headers: authHeaders(token) });
+        setMessage("Task created successfully.");
+      }
+
+      clearTaskForm();
+      await refreshData(token, filters);
+    } catch (error) {
+      setMessage(error.response?.data?.message || "Task save failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function editTask(task) {
+    setEditingTaskId(task._id);
+    setTaskForm({
+      title: task.title || "",
+      description: task.description || "",
+      status: task.status || "todo",
+      priority: task.priority || "medium",
+      dueDate: task.dueDate ? String(task.dueDate).slice(0, 10) : "",
+      category: task.category || "general",
+    });
+    setMessage(`Editing task: ${task.title}`);
+  }
+
+  async function changeTaskStatus(task, status) {
+    if (!token) return;
+
+    setBusy(true);
+    try {
+      await api.patch(`/tasks/${task._id}/status`, { status }, { headers: authHeaders(token) });
+      setMessage(`Task status changed to ${status}.`);
+      await refreshData(token, filters);
+    } catch (error) {
+      setMessage(error.response?.data?.message || "Could not update task status.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeTask(taskId) {
+    if (!token) return;
+
+    setBusy(true);
+    try {
+      await api.delete(`/tasks/${taskId}`, { headers: authHeaders(token) });
+      setMessage("Task removed.");
+      if (editingTaskId === taskId) {
+        clearTaskForm();
+      }
+      await refreshData(token, filters);
+    } catch (error) {
+      setMessage(error.response?.data?.message || "Could not delete task.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applyFilters(event) {
+    event.preventDefault();
+    await refreshData(token, filters);
+  }
+
+  async function resetFilters() {
+    setFilters(defaultFilters);
+    await refreshData(token, defaultFilters);
+  }
 
   return (
     <div className="page-shell">
@@ -241,150 +259,248 @@ function App() {
       <div className="bg-orb bg-orb-b" />
 
       <nav className="top-navbar">
-        <a href="#" className="nav-logo" style={{ textDecoration: 'none' }}>
+        <a href="#overview" className="nav-logo" style={{ textDecoration: "none" }}>
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
-          <span className="nav-title">DevOps Project</span>
+          <span className="nav-title">DevOps Task Platform</span>
         </a>
         <ul className="nav-links">
-          <li><a href="#architecture">Architecture</a></li>
+          <li><a href="#overview">Overview</a></li>
+          <li><a href="#dashboard">Dashboard</a></li>
+          <li><a href="#tasks">Tasks</a></li>
           <li><a href="#workflow">Workflow</a></li>
-          <li><a href="#console">Live Console</a></li>
         </ul>
         <div className="nav-user">
-          <div className="avatar">A</div>
-          <span>Arpit</span>
+          <div className="avatar">{user ? user.name.charAt(0).toUpperCase() : "A"}</div>
+          <div className="nav-user-text">
+            <span>{user ? user.name : "Guest"}</span>
+            <small>{user ? user.email : "Sign in required"}</small>
+          </div>
+          {token ? (
+            <button className="ghost-btn compact-btn" onClick={logout} type="button">Logout</button>
+          ) : null}
         </div>
       </nav>
 
       <main className="app-wrap">
-        <section className="hero card" id="architecture">
-          <p className="eyebrow">Assessment Showcase</p>
-          <h1>Development of Multi-Container Microservices Application</h1>
+        <section className="hero card" id="overview">
+          <p className="eyebrow">Microservices Showcase</p>
+          <h1>Development of Multi-Container Microservices Application using Docker Compose</h1>
           <p className="subtitle">
-            Docker Compose setup with React frontend, Node.js backend API, and MongoDB database,
-            including CI/CD delivery flow and runtime data synchronization.
+            This version moves beyond basic CRUD. It includes authenticated task ownership, rich task metadata, live filtering, dashboard analytics, and a cleaner frontend/backend split inside Docker Compose.
           </p>
 
-          <div className="service-grid">
-            <article className="service-card">
-              <h3>Frontend</h3>
-              <p>React app collects input and visualizes synced records.</p>
-            </article>
-            <article className="service-card">
-              <h3>Backend</h3>
-              <p>Node.js API validates requests and manages persistence logic.</p>
-            </article>
-            <article className="service-card">
-              <h3>Database</h3>
-              <p>MongoDB stores and serves item documents for the API layer.</p>
-            </article>
+          <div className="hero-metrics">
+            {statusBadges.map((item) => (
+              <article key={item.label} className={`metric-card tone-${item.tone}`}>
+                <span>{item.label}</span>
+                <strong>{item.value}</strong>
+              </article>
+            ))}
           </div>
+        </section>
+
+        <section className="dashboard-grid" id="dashboard">
+          <article className="card auth-card">
+            <div className="section-head">
+              <div>
+                <p className="eyebrow">Authentication</p>
+                <h2>{token ? "Current Session" : authMode === "login" ? "Welcome Back" : "Create Account"}</h2>
+              </div>
+              <div className="mode-switch">
+                <button type="button" className={authMode === "login" ? "switch-btn active" : "switch-btn"} onClick={() => setAuthMode("login")}>Login</button>
+                <button type="button" className={authMode === "register" ? "switch-btn active" : "switch-btn"} onClick={() => setAuthMode("register")}>Register</button>
+              </div>
+            </div>
+
+            {token ? (
+              <div className="session-panel">
+                <p className="hint">You are signed in as <strong>{user?.name}</strong>. Tasks are stored per user account.</p>
+                <div className="token-pill">JWT session active</div>
+              </div>
+            ) : (
+              <form className="stack-form" onSubmit={handleAuthSubmit}>
+                {authMode === "register" ? (
+                  <input className="item-input" placeholder="Full name" value={authForm.name} onChange={(event) => setAuthForm({ ...authForm, name: event.target.value })} />
+                ) : null}
+                <input className="item-input" type="email" placeholder="Email" value={authForm.email} onChange={(event) => setAuthForm({ ...authForm, email: event.target.value })} />
+                <input className="item-input" type="password" placeholder="Password" value={authForm.password} onChange={(event) => setAuthForm({ ...authForm, password: event.target.value })} />
+                <button className="add-btn" type="submit" disabled={authBusy}>{authBusy ? "Processing..." : authMode === "login" ? "Login" : "Register"}</button>
+              </form>
+            )}
+          </article>
+
+          <article className="card">
+            <div className="section-head">
+              <div>
+                <p className="eyebrow">Analytics</p>
+                <h2>Task Dashboard</h2>
+              </div>
+              <span className="tracker-badge">{busy ? "Syncing" : "Live"}</span>
+            </div>
+
+            <div className="summary-grid">
+              <div className="summary-card"><span>Total</span><strong>{summary.total}</strong></div>
+              <div className="summary-card"><span>Completed</span><strong>{summary.completed}</strong></div>
+              <div className="summary-card"><span>Overdue</span><strong>{summary.overdue}</strong></div>
+              <div className="summary-card"><span>Completion</span><strong>{completionRate}%</strong></div>
+            </div>
+
+            <div className="status-bars">
+              {Object.entries(summary.byStatus).map(([key, value]) => (
+                <div key={key} className="bar-row">
+                  <span>{key}</span>
+                  <div className="bar-track"><div className="bar-fill" style={{ width: summary.total ? `${(value / summary.total) * 100}%` : "0%" }} /></div>
+                  <strong>{value}</strong>
+                </div>
+              ))}
+            </div>
+          </article>
         </section>
 
         <section className="card" id="workflow">
-          <h2>CI/CD and Deployment Workflow</h2>
-          <img 
-            src={FlowImage} 
-            alt="CI/CD Flow Diagram" 
-            className="flow-image" 
-          />
+          <div className="section-head">
+            <div>
+              <p className="eyebrow">Deployment Workflow</p>
+              <h2>Docker Compose + CI/CD Flow</h2>
+            </div>
+            <span className="mini-note">Frontend, backend, MongoDB, and Mongo Express</span>
+          </div>
+          <img src={FlowImage} alt="CI/CD Flow Diagram" className="flow-image" />
+          <p className="hint">
+            The app now demonstrates not just containerization, but also user login, task ownership, analytics, API security, and a database inspection tool for the container stack.
+          </p>
         </section>
 
-        <section className={`card tracker-card action-${activeActionMeta.accent}`} id="console">
-          <div className="tracker-head">
+        <section className="card" id="tasks">
+          <div className="section-head">
             <div>
-              <p className="eyebrow">{activeActionMeta.label} Flow</p>
-              <h2>Live Data Console</h2>
+              <p className="eyebrow">Task Management</p>
+              <h2>{editingTaskId ? "Edit Task" : "Create Task"}</h2>
             </div>
-            <span className="tracker-badge">{isSimulating ? "Live Sync" : "Idle"}</span>
+            <span className={`tracker-badge ${tasks.some(isOverdue) ? "warning" : ""}`}>{busy ? "Working" : "Ready"}</span>
           </div>
-          <p className="hint" style={{ marginBottom: '24px' }}>
-            {activeActionMeta.description} Use the inputs below to trigger actions and watch the data journey in real-time.
-          </p>
 
-          <div className="transfer-node" style={{ marginBottom: '32px' }}>
-            <div className="transfer-track" aria-hidden="true">
-              <div
-                className={`transfer-fill action-${activeActionMeta.accent}`}
-                style={{
-                  width: isSimulating
-                    ? `${simulationProgress}%`
-                    : flowStepIndex < 0
-                      ? "0%"
-                      : `${((flowStepIndex + 1) / 5) * 100}%`,
-                  opacity: isSimulating ? 1 : 0.8,
-                }}
-              />
-              <div
-                className={`transfer-glow action-${activeActionMeta.accent}`}
-                style={{ left: `calc(${simulationProgress}% - 8px)`, opacity: isSimulating ? 1 : 0 }}
-              />
+          <form className="task-form" onSubmit={handleTaskSubmit}>
+            <input className="item-input" placeholder="Task title" value={taskForm.title} onChange={(event) => setTaskForm({ ...taskForm, title: event.target.value })} />
+            <textarea className="item-input task-textarea" placeholder="Task description" value={taskForm.description} onChange={(event) => setTaskForm({ ...taskForm, description: event.target.value })} />
+
+            <div className="form-grid">
+              <select className="item-input" value={taskForm.status} onChange={(event) => setTaskForm({ ...taskForm, status: event.target.value })}>
+                <option value="todo">Todo</option>
+                <option value="in-progress">In Progress</option>
+                <option value="done">Done</option>
+              </select>
+              <select className="item-input" value={taskForm.priority} onChange={(event) => setTaskForm({ ...taskForm, priority: event.target.value })}>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+              <input className="item-input" type="date" value={taskForm.dueDate} onChange={(event) => setTaskForm({ ...taskForm, dueDate: event.target.value })} />
+              <input className="item-input" placeholder="Category" value={taskForm.category} onChange={(event) => setTaskForm({ ...taskForm, category: event.target.value })} />
             </div>
-            
-            <ol className="step-list compact" style={{ marginTop: '20px' }}>
-              {activeActionMeta.phases.map((step, index) => {
-                const state = isSimulating
-                  ? simulationStepIndex >= index
-                    ? "done"
-                    : index === simulationStepIndex + 1
-                      ? "active"
-                      : "todo"
-                  : flowStepIndex >= index
-                    ? "done"
-                    : "todo";
 
-                return (
-                  <li key={step} className={`step-item ${state}`}>
-                    <span className="step-index">{index + 1}</span>
-                    <span className="step-text">{step}</span>
-                  </li>
-                );
-              })}
-            </ol>
-            <p className={`status ${status.includes("Failed") ? "error" : "ok"}`}>{status || activeActionMeta.status}</p>
+            <div className="button-row">
+              <button className="add-btn" type="submit" disabled={busy || !token}>{editingTaskId ? "Update Task" : "Add Task"}</button>
+              {editingTaskId ? <button className="clear-btn" type="button" onClick={clearTaskForm}>Cancel Edit</button> : null}
+            </div>
+          </form>
+
+          <div className="filter-panel">
+            <div className="section-head compact-head">
+              <div>
+                <p className="eyebrow">Search + Filter</p>
+                <h3>Control the dataset</h3>
+              </div>
+              <button className="clear-btn" type="button" onClick={resetFilters} disabled={busy}>Reset Filters</button>
+            </div>
+
+            <form className="filter-grid" onSubmit={applyFilters}>
+              <input className="item-input" placeholder="Search title, description, or category" value={filters.search} onChange={(event) => setFilters({ ...filters, search: event.target.value })} />
+              <select className="item-input" value={filters.status} onChange={(event) => setFilters({ ...filters, status: event.target.value })}>
+                <option value="all">All Status</option>
+                <option value="todo">Todo</option>
+                <option value="in-progress">In Progress</option>
+                <option value="done">Done</option>
+              </select>
+              <select className="item-input" value={filters.priority} onChange={(event) => setFilters({ ...filters, priority: event.target.value })}>
+                <option value="all">All Priority</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+              <input className="item-input" placeholder="Category filter" value={filters.category} onChange={(event) => setFilters({ ...filters, category: event.target.value })} />
+              <select className="item-input" value={filters.sortBy} onChange={(event) => setFilters({ ...filters, sortBy: event.target.value })}>
+                <option value="updatedAt">Updated At</option>
+                <option value="dueDate">Due Date</option>
+                <option value="priority">Priority</option>
+                <option value="createdAt">Created At</option>
+                <option value="title">Title</option>
+              </select>
+              <select className="item-input" value={filters.sortOrder} onChange={(event) => setFilters({ ...filters, sortOrder: event.target.value })}>
+                <option value="desc">Descending</option>
+                <option value="asc">Ascending</option>
+              </select>
+              <button className="search-btn full-width" type="submit" disabled={busy || !token}>Apply Filters</button>
+            </form>
           </div>
 
-          <div className="search-row">
-            <input
-              className="item-input"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search item name"
-            />
-            <button className="search-btn" onClick={handleSearch} disabled={isLoading}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{marginRight: '8px'}}><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-              Search
-            </button>
-            <button className="clear-btn" onClick={clearSearch} disabled={isLoading}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{marginRight: '8px'}}><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-              Clear
-            </button>
-          </div>
+          <p className={`status ${message.includes("failed") || message.includes("Could not") || message.includes("expired") ? "error" : "ok"}`}>{message}</p>
 
-          <div className="form-row">
-            <input
-              className="item-input"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Enter item name"
-            />
-            <button className="add-btn" onClick={addItem} disabled={isLoading}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{marginRight: '8px'}}><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-              {isLoading ? "Processing..." : "Add Item"}
-            </button>
-          </div>
+          <div className="task-list">
+            {tasks.map((task) => (
+              <article key={task._id} className={`task-card priority-${task.priority} status-${task.status}`}>
+                <div className="task-card-top">
+                  <div>
+                    <h3>{task.title}</h3>
+                    <p>{task.description || "No description provided."}</p>
+                  </div>
+                  <div className="task-actions">
+                    <button type="button" className="ghost-btn compact-btn" onClick={() => editTask(task)}>Edit</button>
+                    <button type="button" className="delete-btn compact-btn" onClick={() => removeTask(task._id)}>Delete</button>
+                  </div>
+                </div>
 
-          <ul className="item-list">
-            {items.map((i) => (
-              <li key={i._id} className="item-row">
-                <span>{i.name}</span>
-                <button className="delete-btn" onClick={() => deleteItem(i._id)} disabled={isLoading}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{marginRight: '6px'}}><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-                  Delete
-                </button>
-              </li>
+                <div className="task-meta">
+                  <span className="meta-pill">{task.status}</span>
+                  <span className="meta-pill">{task.priority}</span>
+                  <span className="meta-pill">{task.category || "general"}</span>
+                  <span className={`meta-pill ${isOverdue(task) ? "meta-danger" : ""}`}>{formatDate(task.dueDate)}</span>
+                </div>
+
+                <div className="task-footer">
+                  <span>Updated {formatDate(task.updatedAt)}</span>
+                  <div className="inline-actions">
+                    <button type="button" className="switch-btn" onClick={() => changeTaskStatus(task, "todo")}>Todo</button>
+                    <button type="button" className="switch-btn" onClick={() => changeTaskStatus(task, "in-progress")}>In Progress</button>
+                    <button type="button" className="switch-btn" onClick={() => changeTaskStatus(task, "done")}>Done</button>
+                  </div>
+                </div>
+              </article>
             ))}
-          </ul>
+          </div>
+        </section>
+
+        <section className="card">
+          <div className="section-head">
+            <div>
+              <p className="eyebrow">Architecture</p>
+              <h2>Why this is stronger</h2>
+            </div>
+          </div>
+          <div className="architecture-grid">
+            <article className="service-card">
+              <h3>Frontend</h3>
+              <p>Authenticated dashboard, task form, filtering, sorting, and direct task state updates.</p>
+            </article>
+            <article className="service-card">
+              <h3>Backend</h3>
+              <p>JWT authentication, ownership-based task storage, analytics, rate limiting, and health checks.</p>
+            </article>
+            <article className="service-card">
+              <h3>Database</h3>
+              <p>MongoDB stores users and tasks, while Mongo Express provides visibility into the container data layer.</p>
+            </article>
+          </div>
         </section>
       </main>
     </div>
